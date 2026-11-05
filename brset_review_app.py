@@ -6,6 +6,9 @@ import json
 import os
 import pickle
 import random
+import shutil
+import tempfile
+import threading
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -261,6 +264,9 @@ RESPONSES_JSONL = RUNTIME_DATA_DIR / "doctor_review_responses.jsonl"
 SESSION_LOG_CSV = RUNTIME_DATA_DIR / "doctor_review_session_log.csv"
 SESSIONS_JSON = RUNTIME_DATA_DIR / "doctor_review_sessions.json"
 CASE_STATUS_JSON = RUNTIME_DATA_DIR / "doctor_review_case_status.json"
+# Serializes read-modify-write cycles on the runtime state files across gunicorn threads.
+STATE_LOCK = threading.RLock()
+_BACKED_UP_CORRUPT_FILES: set[tuple[str, float]] = set()
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("BRSET_REVIEW_SECRET_KEY", "brset-review-local-secret")
@@ -623,6 +629,34 @@ def resolve_image_path(
     return None
 
 
+def atomic_write_text(path: Path, text: str) -> None:
+    """Write to a temp file in the same directory and swap it in, so readers never see a partial file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+
+def backup_corrupt_file(path: Path) -> None:
+    try:
+        key = (str(path), path.stat().st_mtime)
+        if key in _BACKED_UP_CORRUPT_FILES:
+            return
+        backup = path.with_name(f"{path.name}.corrupt-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
+        shutil.copy2(path, backup)
+        _BACKED_UP_CORRUPT_FILES.add(key)
+        app.logger.error("Backed up corrupt %s to %s", path, backup)
+    except OSError:
+        app.logger.exception("Could not back up corrupt %s", path)
+
+
 def read_csv_rows(path: Path) -> list[dict[str, str]]:
     if not path.exists():
         return []
@@ -639,40 +673,44 @@ def write_csv_rows(path: Path, rows: list[dict[str, Any]], preferred_fields: lis
             for key in row:
                 if key not in fields:
                     fields.append(key)
-    with path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fields, quoting=csv.QUOTE_ALL)
-        writer.writeheader()
-        writer.writerows(
-            [
-                {key: str(row.get(key, "")) for key in fields}
-                for row in rows
-            ]
-        )
+    buffer = io.StringIO(newline="")
+    writer = csv.DictWriter(buffer, fieldnames=fields, quoting=csv.QUOTE_ALL)
+    writer.writeheader()
+    writer.writerows(
+        [
+            {key: str(row.get(key, "")) for key in fields}
+            for row in rows
+        ]
+    )
+    atomic_write_text(path, buffer.getvalue())
 
 
 def read_jsonl_rows(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []
     rows: list[dict[str, Any]] = []
-    with path.open("r", encoding="utf-8") as handle:
+    bad_lines: list[int] = []
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
         for line_number, line in enumerate(handle, start=1):
-            text = line.strip()
+            text = line.strip().strip("\x00")
             if not text:
                 continue
             try:
                 loaded = json.loads(text)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"Invalid JSONL in {path} at line {line_number}") from exc
+            except json.JSONDecodeError:
+                bad_lines.append(line_number)
+                continue
             if isinstance(loaded, dict):
                 rows.append(loaded)
+    if bad_lines:
+        # Keep serving instead of failing every request; the original file is preserved for manual recovery.
+        app.logger.error("Skipping %d invalid JSONL line(s) in %s: %s", len(bad_lines), path, bad_lines[:20])
+        backup_corrupt_file(path)
     return rows
 
 
 def write_jsonl_rows(path: Path, rows: list[dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as handle:
-        for row in rows:
-            handle.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+    atomic_write_text(path, "".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows))
 
 
 def read_response_rows() -> list[dict[str, Any]]:
@@ -692,8 +730,7 @@ def load_sessions() -> dict[str, dict[str, Any]]:
 
 
 def save_sessions(sessions: dict[str, dict[str, Any]]) -> None:
-    SESSIONS_JSON.parent.mkdir(parents=True, exist_ok=True)
-    SESSIONS_JSON.write_text(json.dumps(sessions, indent=2), encoding="utf-8")
+    atomic_write_text(SESSIONS_JSON, json.dumps(sessions, indent=2))
 
 
 def load_case_statuses() -> dict[str, Any]:
@@ -703,8 +740,7 @@ def load_case_statuses() -> dict[str, Any]:
 
 
 def save_case_statuses(statuses: dict[str, Any]) -> None:
-    CASE_STATUS_JSON.parent.mkdir(parents=True, exist_ok=True)
-    CASE_STATUS_JSON.write_text(json.dumps(statuses, indent=2), encoding="utf-8")
+    atomic_write_text(CASE_STATUS_JSON, json.dumps(statuses, indent=2))
 
 
 def status_bucket(statuses: dict[str, Any], session_id: str, mode: str) -> dict[str, Any]:
@@ -718,16 +754,17 @@ def mark_case_status(
     state: str,
     needs_recheck: bool | None = None,
 ) -> None:
-    statuses = load_case_statuses()
-    bucket = status_bucket(statuses, session_id, mode)
-    image_id = normalize_image_id(image_id)
-    current = bucket.get(image_id, {})
-    current["state"] = state
-    current["updated_at"] = now()
-    if needs_recheck is not None:
-        current["needs_recheck"] = bool(needs_recheck)
-    bucket[image_id] = current
-    save_case_statuses(statuses)
+    with STATE_LOCK:
+        statuses = load_case_statuses()
+        bucket = status_bucket(statuses, session_id, mode)
+        image_id = normalize_image_id(image_id)
+        current = bucket.get(image_id, {})
+        current["state"] = state
+        current["updated_at"] = now()
+        if needs_recheck is not None:
+            current["needs_recheck"] = bool(needs_recheck)
+        bucket[image_id] = current
+        save_case_statuses(statuses)
 
 
 def case_status_for(
@@ -907,7 +944,6 @@ def active_session_id() -> str:
 
 
 def log_event(event: str, payload: dict[str, Any]) -> None:
-    rows = read_csv_rows(SESSION_LOG_CSV)
     session_id = str(payload.get("session_id") or payload.get("reviewer_session_uid") or "")
     mode = payload.get("mode", "")
     model_key = payload.get("dinomaly_model", DEFAULT_DINOMALY_MODEL)
@@ -949,8 +985,10 @@ def log_event(event: str, payload: dict[str, Any]) -> None:
         "total_cases": payload.get("total_cases", len(test_names())),
         "details_json": json.dumps(details, sort_keys=True),
     }
-    rows.append(row)
-    write_csv_rows(SESSION_LOG_CSV, rows, SESSION_LOG_FIELDS)
+    with STATE_LOCK:
+        rows = read_csv_rows(SESSION_LOG_CSV)
+        rows.append(row)
+        write_csv_rows(SESSION_LOG_CSV, rows, SESSION_LOG_FIELDS)
 
 
 def response_model_key(row: dict[str, Any]) -> str:
@@ -1111,20 +1149,22 @@ def disease_certainties_from_response(previous: dict[str, str]) -> dict[str, str
 
 
 def upsert_response(response: dict[str, Any]) -> None:
-    rows = read_response_rows()
-    key = response_key(response)
-    rows = [row for row in rows if response_key(row) != key]
-    rows.append(response)
-    write_response_rows(rows)
+    with STATE_LOCK:
+        rows = read_response_rows()
+        key = response_key(response)
+        rows = [row for row in rows if response_key(row) != key]
+        rows.append(response)
+        write_response_rows(rows)
 
 
 def delete_response(session_id: str, mode: str, image_id: str, model_key: str = DEFAULT_DINOMALY_MODEL) -> bool:
-    rows = read_response_rows()
-    key = (session_id, mode, dinomaly_model_key(model_key) if mode in MODEL_SCOPED_MODES else "", normalize_image_id(image_id))
-    kept = [row for row in rows if response_key(row) != key]
-    deleted = len(kept) != len(rows)
-    if rows:
-        write_response_rows(kept)
+    with STATE_LOCK:
+        rows = read_response_rows()
+        key = (session_id, mode, dinomaly_model_key(model_key) if mode in MODEL_SCOPED_MODES else "", normalize_image_id(image_id))
+        kept = [row for row in rows if response_key(row) != key]
+        deleted = len(kept) != len(rows)
+        if rows:
+            write_response_rows(kept)
     return deleted
 
 
