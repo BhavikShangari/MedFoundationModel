@@ -8,10 +8,10 @@ Models (checkpoint)
   RetiZero         /mnt/data3/bhavik/RetiZero/checkpoints/finetune_JSIEC_1.0.pt
 
 Grad-CAM (target = ground-truth class; each model uses its own eval preprocessing)
-  MedNomaly-H/HD   output of last decoder block (as Dinomaly/gradcam_viz.py)
+  MedNomaly-H/HD   last encoder block + last decoder block, summed (the head reads both streams;
+                   decoder-only Grad-CAM as in Dinomaly/gradcam_viz.py misses the encoder half)
   RETFound-MAE     output of last ViT block, native global-avg pooling (as RETFound/gradcam.py)
-  RETFound-DINOv2  output of last ViT block; prediction from native CLS forward, CAM pass with
-                   avg pooling (as RETFound/gradcam.py)
+  RETFound-DINOv2  input of last ViT block, native CLS pooling (CLS-token model; same as RetiZero)
   RetiZero         input of last ViT block (CLS-token model; as RetiZero/gradcam.py)
 
 Display: all panels show the same region of the original image (the RETFound centre crop, which every
