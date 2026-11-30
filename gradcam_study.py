@@ -31,6 +31,51 @@ CONFIDENCE_LEVELS = ("low", "medium", "high")
 CASE_ORDER_SEED = 20261130
 MODEL_NAMES = ["MedNomaly-H", "MedNomaly-HD", "RETFound-MAE", "RETFound-DINOv2", "RetiZero"]
 
+# Full condition names keyed by JSIEC class ID, from Supplementary Table 1 of Cen et al., Nat Commun 2021
+# (doi:10.1038/s41467-021-25138-w), with abbreviations expanded per the paper's abbreviation list and Methods.
+# Values are (full name, parent category shown for subclasses or None).
+CONDITION_NAMES: dict[str, tuple[str, str | None]] = {
+    "0.0": ("Normal fundus", None),
+    "0.1": ("Tessellated fundus", None),
+    "0.2": ("Large optic cup", None),
+    "0.3": ("Mild nonproliferative diabetic retinopathy (DR1)", None),
+    "1.0": ("Moderate nonproliferative diabetic retinopathy (DR2)", "Referable diabetic retinopathy"),
+    "1.1": ("Severe nonproliferative or proliferative diabetic retinopathy (DR3)", "Referable diabetic retinopathy"),
+    "2.0": ("Branch retinal vein occlusion (BRVO)", "Retinal vein occlusion (RVO)"),
+    "2.1": ("Central retinal vein occlusion (CRVO)", "Retinal vein occlusion (RVO)"),
+    "3": ("Retinal artery occlusion (RAO)", None),
+    "4": ("Rhegmatogenous retinal detachment (RD)", None),
+    "5.0": ("Central serous chorioretinopathy (CSCR)", "Posterior serous/exudative retinal detachment"),
+    "5.1": ("Vogt-Koyanagi-Harada (VKH) disease", "Posterior serous/exudative retinal detachment"),
+    "6": ("Maculopathy", None),
+    "7": ("Epiretinal membrane (ERM)", None),
+    "8": ("Macular hole (MH)", None),
+    "9": ("Pathological myopia", None),
+    "10.0": ("Possible glaucoma", "Optic nerve degeneration"),
+    "10.1": ("Optic atrophy", "Optic nerve degeneration"),
+    "11": ("Severe hypertensive retinopathy", None),
+    "12": ("Disc swelling and elevation", None),
+    "13": ("Dragged disc", None),
+    "14": ("Congenital disc abnormality", None),
+    "15.0": ("Retinitis pigmentosa (RP)", "Pigmentary degeneration"),
+    "15.1": ("Bietti crystalline dystrophy", "Pigmentary degeneration"),
+    "16": ("Peripheral retinal degeneration and break", None),
+    "17": ("Myelinated nerve fiber", None),
+    "18": ("Vitreous particles", None),
+    "19": ("Fundus neoplasm", None),
+    "20": ("Massive hard exudates", None),
+    "21": ("Yellow-white spots/flecks", None),
+    "22": ("Cotton-wool spots", None),
+    "23": ("Vessel tortuosity", None),
+    "24": ("Chorioretinal atrophy/coloboma", None),
+    "25": ("Preretinal haemorrhage", None),
+    "26": ("Fibrosis", None),
+    "27": ("Laser spots", None),
+    "28": ("Silicon oil in eye", None),
+    "29.0": ("Blur fundus without proliferative diabetic retinopathy (PDR)", "Blur fundus"),
+    "29.1": ("Blur fundus with suspected proliferative diabetic retinopathy (PDR)", "Blur fundus"),
+}
+
 RESPONSE_FIELDS = [
     "timestamp",
     "reader_id",
@@ -85,6 +130,13 @@ def display_class(label: str) -> str:
     return re.sub(r"^[\d.]+", "", label).strip() or label
 
 
+def condition_name(label: str) -> tuple[str, str | None]:
+    match = re.match(r"^(\d+(?:\.\d+)?)\.", label)
+    if match and match.group(1) in CONDITION_NAMES:
+        return CONDITION_NAMES[match.group(1)]
+    return display_class(label), None
+
+
 def reader_key(contact: str) -> str:
     return contact.strip().lower()
 
@@ -110,7 +162,8 @@ def cases() -> list[dict[str, Any]]:
                 {
                     "case_id": row["case"],
                     "class": row["class"],
-                    "label": display_class(row["class"]),
+                    "label": condition_name(row["class"])[0],
+                    "category": condition_name(row["class"])[1],
                     "file_stem": stem,
                     "letters": {letter: key[f"Model {letter}"] for letter in MODEL_LETTERS},
                 }
@@ -404,7 +457,7 @@ CASE_BODY = """
     <div class="topbar">
       <div>
         <div class="title">Case {{ case.position }} of {{ total }}</div>
-        <div class="subtitle">Diagnosis: <strong>{{ case.label }}</strong></div>
+        <div class="subtitle">Diagnosis: <strong>{{ case.label }}</strong>{% if case.category %} &middot; Category: {{ case.category }}{% endif %}</div>
       </div>
       <div class="timer-box"><div class="timer-label">Review time</div><div class="timer-value" data-review-timer-value>00:00</div></div>
     </div>
