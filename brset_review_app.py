@@ -1840,6 +1840,33 @@ document.addEventListener("DOMContentLoaded", function () {
 """
 
 
+STUDY_SELECT_BODY = """
+<style>
+.study-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+.study-card { display: block; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 18px; }
+.study-card:hover { border-color: var(--accent); }
+.study-card h2 { margin: 0 0 6px; font-size: 18px; }
+.study-card p { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.45; }
+</style>
+<div class="profile-wrap">
+  <div class="topbar">
+    <div>
+      <h1 class="title">Clinical Reader Studies</h1>
+      <div class="subtitle">Choose the study you have been asked to take part in.</div>
+    </div>
+  </div>
+  <div class="study-grid">
+    <a class="study-card" href="{{ url_for('profile') }}">
+      <h2>BRSET Clinical Review</h2>
+      <p>Review fundus scans and record diagnoses, with or without Dinomaly anomaly maps and retrieved cases.</p>
+    </a>
+    <a class="study-card" href="{{ url_for('gradcam.profile') }}">
+      <h2>Grad-CAM Reader Study</h2>
+      <p>For each fundus image, choose which of five blinded activation maps best highlights the region relevant to the diagnosis.</p>
+    </a>
+  </div>
+</div>
+"""
 PROFILE_BODY = """
 <div class="profile-wrap">
   <div class="topbar">
@@ -2389,6 +2416,11 @@ def case_cells_for(
 
 
 @app.get("/")
+def study_select() -> str:
+    return render_page(STUDY_SELECT_BODY)
+
+
+@app.get("/brset")
 def profile() -> str:
     return render_page(
         PROFILE_BODY,
@@ -2800,6 +2832,11 @@ def zoom_compare(image_id: str) -> str:
 @app.get("/favicon.ico")
 def favicon() -> Response:
     return Response(status=204)
+
+
+from gradcam_study import register_gradcam_study  # noqa: E402
+
+register_gradcam_study(app, css=CSS, data_dir=RUNTIME_DATA_DIR, lock=STATE_LOCK, atomic_write_text=atomic_write_text)
 
 
 if __name__ == "__main__":

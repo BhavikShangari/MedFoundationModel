@@ -23,3 +23,8 @@ doctor_review_responses.local.jsonl
 doctor_review_session_log.local.csv
 doctor_review_sessions.local.json
 doctor_review_case_status.local.json
+
+# Grad-CAM reader study runtime state.
+gradcam_reader_responses.jsonl
+gradcam_reader_session_log.csv
+gradcam_reader_sessions.json
